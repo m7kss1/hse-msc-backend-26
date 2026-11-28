@@ -52,6 +52,6 @@ class ValidationIssue(BaseModel):
 
 
 class ErrorResponse(BaseModel):
-    code: Literal["validation_error", "internal_error"]
+    code: Literal["validation_error", "internal_error", "item_not_found"]
     message: str
     details: list[ValidationIssue] = Field(default_factory=list)

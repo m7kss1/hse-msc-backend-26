@@ -9,6 +9,10 @@ from moderation.api.schemas import ErrorResponse, ValidationIssue
 logger = logging.getLogger(__name__)
 
 
+class ItemNotFoundError(Exception):
+    pass
+
+
 async def validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
     error = ErrorResponse(
         code="validation_error",
@@ -19,6 +23,11 @@ async def validation_error_handler(request: Request, exc: RequestValidationError
         ],
     )
     return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content=error.model_dump())
+
+
+async def item_not_found_handler(request: Request, exc: ItemNotFoundError) -> JSONResponse:
+    error = ErrorResponse(code="item_not_found", message="Объявление не найдено.")
+    return JSONResponse(status_code=status.HTTP_404_NOT_FOUND, content=error.model_dump())
 
 
 async def internal_error_handler(request: Request, exc: Exception) -> JSONResponse:

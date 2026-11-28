@@ -22,10 +22,10 @@ jobs:
         python-version: ["3.12", "3.13"]
     steps:
       - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up uv and Python
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
         with:
           version: "0.13.8"
           python-version: ${{ matrix.python-version }}
@@ -42,6 +42,12 @@ jobs:
 
       - name: Check types
         run: uv run --no-sync mypy
+
+      - name: Start PostgreSQL
+        run: docker compose up -d --wait
+
+      - name: Apply database migrations
+        run: uv run --no-sync pgmigrate -d db -t latest migrate
 
       - name: Run tests with branch coverage
         run: uv run --no-sync pytest

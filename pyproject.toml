@@ -3,23 +3,33 @@ requires = ["hatchling>=1.27,<2"]
 build-backend = "hatchling.build"
 
 [project]
-name = "homework-01-moderation"
+name = "homework-03-moderation"
 version = "0.1.0"
-description = "ДЗ 1: сервис модерации объявлений на FastAPI"
+description = "ДЗ 3: сервис модерации объявлений на FastAPI и PostgreSQL"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "asyncpg>=0.30,<1",
     "fastapi[standard]>=0.115,<1",
+    "psycopg2-binary>=2.9,<3",
     "pydantic>=2.10,<3",
+    "yandex-pgmigrate>=1,<2",
 ]
 
 [dependency-groups]
 dev = [
+    "asyncpg-stubs>=0.30,<1",
     "httpx>=0.28,<1",
     "mypy>=1.15,<2",
     "pytest>=8.3,<10",
+    "pytest-asyncio>=1,<2",
     "pytest-cov>=6,<8",
     "ruff>=0.11,<1",
+]
+
+[tool.uv]
+exclude-dependencies = [
+    { package = { name = "yandex-pgmigrate" }, dependencies = ["psycopg2"] },
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -30,6 +40,7 @@ entrypoint = "main:app"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"
 addopts = "-ra --strict-config --strict-markers --cov=moderation --cov-branch --cov-report=term-missing --cov-fail-under=100"
 
 [tool.coverage.run]
