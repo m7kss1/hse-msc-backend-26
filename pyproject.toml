@@ -3,12 +3,13 @@ requires = ["hatchling>=1.27,<2"]
 build-backend = "hatchling.build"
 
 [project]
-name = "homework-03-moderation"
+name = "homework-04-moderation"
 version = "0.1.0"
-description = "ДЗ 3: сервис модерации объявлений на FastAPI и PostgreSQL"
+description = "ДЗ 4: сервис модерации объявлений на FastAPI и PostgreSQL"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "aiokafka>=0.12,<1",
     "asyncpg>=0.30,<1",
     "fastapi[standard]>=0.115,<1",
     "psycopg2-binary>=2.9,<3",
@@ -62,4 +63,8 @@ select = ["E", "F", "I", "UP", "B", "SIM", "C4", "RUF"]
 [tool.mypy]
 python_version = "3.12"
 strict = true
-files = ["src", "main.py", "tests"]
+files = ["jobs", "src", "main.py", "tests"]
+
+[[tool.mypy.overrides]]
+module = ["aiokafka", "aiokafka.*"]
+ignore_missing_imports = true

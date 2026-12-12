@@ -52,6 +52,23 @@ class ValidationIssue(BaseModel):
 
 
 class ErrorResponse(BaseModel):
-    code: Literal["validation_error", "internal_error", "item_not_found"]
+    code: Literal["validation_error", "internal_error", "item_not_found", "task_not_found"]
     message: str
     details: list[ValidationIssue] = Field(default_factory=list)
+
+
+class TaskRequest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    item_id: int = Field(gt=0, le=2_147_483_647)
+
+
+class PendingTask(BaseModel):
+    task_id: int
+    status: Literal["pending"] = "pending"
+
+
+class TaskResult(BaseModel):
+    task_id: int
+    status: Literal["pending", "completed", "failed"]
+    is_violation: bool | None
+    error_message: str | None

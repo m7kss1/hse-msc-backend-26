@@ -1,13 +1,21 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Path, Query, status
 from pydantic import BeforeValidator
 
 from moderation.api.dependencies import get_moderation_service
-from moderation.api.errors import ItemNotFoundError
-from moderation.api.schemas import ErrorResponse, PredictRequest
+from moderation.api.errors import ItemNotFoundError, TaskNotFoundError
+from moderation.api.schemas import (
+    ErrorResponse,
+    PendingTask,
+    PredictRequest,
+    TaskRequest,
+    TaskResult,
+)
+from moderation.audit import audit_prediction
 from moderation.database import connect
 from moderation.repositories.items import ItemRepository
+from moderation.repositories.tasks import enqueue, get_task
 from moderation.services.moderation import ModerationService
 
 router = APIRouter()
@@ -37,9 +45,12 @@ async def root() -> dict[str, str]:
 )
 def predict(
     payload: PredictRequest,
+    background_tasks: BackgroundTasks,
     service: Annotated[ModerationService, Depends(get_moderation_service)],
 ) -> bool:
-    return service.predict(payload.to_domain())
+    result = service.predict(payload.to_domain())
+    background_tasks.add_task(audit_prediction, payload.item_id, result, "/predict")
+    return result
 
 
 @router.get(
@@ -62,6 +73,7 @@ async def simple_predict(
         BeforeValidator(int),
         Query(gt=0, le=2_147_483_647, description="Идентификатор объявления"),
     ],
+    background_tasks: BackgroundTasks,
     service: Annotated[ModerationService, Depends(get_moderation_service)],
 ) -> bool:
     async with connect() as connection:
@@ -70,4 +82,29 @@ async def simple_predict(
     if listing is None:
         raise ItemNotFoundError
 
-    return service.predict(listing)
+    result = service.predict(listing)
+    background_tasks.add_task(audit_prediction, item_id, result, "/simple_predict")
+    return result
+
+
+@router.post(
+    "/async_predict",
+    tags=["Moderation"],
+    responses={400: {"model": ErrorResponse}, 404: {"model": ErrorResponse}},
+)
+async def async_predict(payload: TaskRequest) -> PendingTask:
+    return await enqueue(payload.item_id)
+
+
+@router.get(
+    "/moderation_result/{task_id}",
+    tags=["Moderation"],
+    responses={400: {"model": ErrorResponse}, 404: {"model": ErrorResponse}},
+)
+async def moderation_result(
+    task_id: Annotated[int, BeforeValidator(int), Path(gt=0, le=2_147_483_647)],
+) -> TaskResult:
+    result = await get_task(task_id)
+    if result is None:
+        raise TaskNotFoundError
+    return result

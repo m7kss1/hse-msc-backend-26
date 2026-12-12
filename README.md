@@ -1,4 +1,4 @@
-# Homework 3
+# Homework 4
 
 Сервис модерации объявлений на FastAPI и PostgreSQL, Python 3.12 и uv
 
@@ -8,8 +8,20 @@
 uv sync --locked
 docker compose up -d --wait
 uv run pgmigrate -d db -t latest migrate
-uv run fastapi dev
+docker/redpanda/create_topics.sh
+mkdir -p logs
 ```
+
+Из корня проекта запустите в трёх терминалах по одному процессу.
+
+```bash
+uv run fastapi dev
+uv run python -m jobs.outbox_relay
+uv run python -m jobs.moderation_worker
+```
+
+Relay и воркер подключаются к брокеру по адресу `localhost:9092`. Его можно изменить
+через `KAFKA_BROKERS`. Redpanda Console доступна по адресу http://localhost:8080.
 
 После активации `.venv` можно запускать `pgmigrate` и `fastapi dev` напрямую.
 Сервис подключается к локальной базе `hw` на порту `5435`. Адрес подключения можно
@@ -76,6 +88,29 @@ RETURNING id;
 
 Подставьте возвращённый `id` в запрос к `/simple_predict`. Для такого объявления
 ручка вернёт `true`
+
+## Фоновая модерация
+
+```bash
+curl -X POST http://127.0.0.1:8000/async_predict -H 'Content-Type: application/json' -d '{"item_id":1}'
+curl http://127.0.0.1:8000/moderation_result/1
+```
+
+В первом запросе укажите идентификатор существующего объявления. Для второго возьмите
+`task_id` из ответа. Задача и событие outbox создаются одной транзакцией. Relay публикует
+событие в `moderation.requests`, воркер сохраняет решение и подтверждает offset.
+Статус меняется с `pending` на `completed` с результатом в `is_violation` или на
+`failed` с причиной в `error_message`. Необработанные сообщения доступны в
+`moderation.requests.dlq`.
+
+Аудит-запись в `logs/predictions.jsonl` может потеряться при перезапуске сразу после
+ответа, поскольку BackgroundTasks выполняется в процессе API. Для модерации задача
+и событие сохраняются в PostgreSQL до ответа, поэтому обработка продолжится после перезапуска.
+
+Для мониторинга замените `/opt/moderation` в `jobs/crontab.example` абсолютным путём
+к проекту и добавьте строку в `crontab -e`. Каждые пять минут скрипт пишет метрики
+в `logs/moderation_monitor.log`. Для разового запуска выполните
+`uv run python -m jobs.moderation_monitor`.
 
 ## Тесты
 

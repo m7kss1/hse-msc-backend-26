@@ -4,9 +4,9 @@ from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 
 from moderation.api.errors import (
-    ItemNotFoundError,
+    NotFoundError,
     internal_error_handler,
-    item_not_found_handler,
+    not_found_handler,
     validation_error_handler,
 )
 from moderation.api.routes import router
@@ -15,7 +15,12 @@ from moderation.api.routes import router
 class ModerationApp(FastAPI):
     def openapi(self) -> dict[str, Any]:
         schema = super().openapi()
-        for path, method in (("/predict", "post"), ("/simple_predict", "get")):
+        for path, method in (
+            ("/predict", "post"),
+            ("/simple_predict", "get"),
+            ("/async_predict", "post"),
+            ("/moderation_result/{task_id}", "get"),
+        ):
             schema["paths"][path][method]["responses"].pop("422", None)
         return schema
 
@@ -31,7 +36,7 @@ def create_app() -> FastAPI:
         ],
     )
     application.exception_handler(RequestValidationError)(validation_error_handler)
-    application.exception_handler(ItemNotFoundError)(item_not_found_handler)
+    application.exception_handler(NotFoundError)(not_found_handler)
     application.exception_handler(Exception)(internal_error_handler)
     application.include_router(router)
     return application
