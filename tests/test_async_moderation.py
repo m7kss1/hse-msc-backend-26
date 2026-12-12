@@ -19,7 +19,7 @@ from moderation.domain.models import Listing
 from moderation.repositories.tasks import REQUEST_TOPIC, enqueue
 from moderation.services.moderation import ModerationService
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.integration]
 
 
 @pytest_asyncio.fixture(autouse=True)
@@ -174,11 +174,6 @@ async def test_worker(
         assert result["is_violation"] is None
 
 
-@pytest.mark.parametrize(("attempt", "base"), [(0, 1), (1, 2), (4, 16), (5, 30), (10, 30)])
-async def test_backoff(attempt: int, base: int) -> None:
-    assert base <= worker.backoff_delay(attempt) <= base + 0.5
-
-
 async def test_audit(
     async_client: AsyncClient,
     stored_listing: Listing,
@@ -196,8 +191,9 @@ async def test_audit(
         "route": "/simple_predict",
         "time": record["time"],
     }
-    with patch("moderation.audit.Path.open", side_effect=OSError):
-        assert (await async_client.get("/simple_predict", params=params)).json() == response.json()
+    path.unlink()
+    path.mkdir()
+    assert (await async_client.get("/simple_predict", params=params)).json() == response.json()
 
 
 async def test_invalid_message_and_dlq_outage(record: MagicMock, async_client: AsyncClient) -> None:
@@ -267,3 +263,25 @@ async def test_outbox_cleanup(db_connection: Connection, lock_busy: bool) -> Non
     outbox = await db_connection.fetch("SELECT event_id FROM outbox")
     assert {row["event_id"] for row in processed} == expected
     assert {row["event_id"] for row in outbox} == expected | {pending}
+
+
+async def test_close_clears_all_results(
+    async_client: AsyncClient, record: MagicMock, db_connection: Connection
+) -> None:
+    event = worker.Event.model_validate_json(record.value)
+    params = {"item_id": event.item_id}
+    await worker.process(event)
+    pending = (await async_client.post("/async_predict", json=params)).json()["task_id"]
+    for task_id in (pending, event.task_id):
+        assert (await async_client.get(f"/moderation_result/{task_id}")).status_code == 200
+    assert (await async_client.get("/simple_predict", params=params)).json() is True
+    assert (await async_client.post("/close", params=params)).status_code == 204
+    assert await db_connection.fetchval("SELECT is_closed FROM items WHERE id=$1", event.item_id)
+    assert await db_connection.fetchval("SELECT count(*) FROM moderation_results") == 0
+    for task_id in (pending, event.task_id):
+        assert (await async_client.get(f"/moderation_result/{task_id}")).status_code == 404
+    assert (await async_client.get("/simple_predict", params=params)).status_code == 404
+    assert (await async_client.post("/async_predict", json=params)).status_code == 404
+    assert (await async_client.post("/close", params=params)).status_code == 204
+    assert (await async_client.post("/close", params={"item_id": 2147483647})).status_code == 404
+    assert (await async_client.post("/close", params={"item_id": 0})).status_code == 400

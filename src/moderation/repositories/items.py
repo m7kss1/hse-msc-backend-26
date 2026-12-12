@@ -33,7 +33,8 @@ class ItemRepository:
                    items.name, items.description, items.category, items.images_qty
             FROM items
             JOIN users ON users.id = items.seller_id
-            WHERE items.id = $1
+            WHERE items.id = $1 AND NOT items.is_closed
+            FOR SHARE OF items
             """,
             item_id,
         )

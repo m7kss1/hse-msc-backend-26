@@ -1,9 +1,13 @@
+import asyncio
 import json
 from uuid import uuid4
 
 from moderation.api.errors import ItemNotFoundError
 from moderation.api.schemas import PendingTask, TaskResult
 from moderation.database import connect
+from moderation.repositories.cache import PredictionCache
+from moderation.repositories.items import ItemRepository
+from moderation.services.moderation import ModerationService
 
 REQUEST_TOPIC = "moderation.requests"
 
@@ -13,7 +17,7 @@ async def enqueue(item_id: int) -> PendingTask:
         row = await db.fetchrow(
             """
             INSERT INTO moderation_results (item_id)
-            SELECT id FROM items WHERE id = $1 FOR KEY SHARE
+            SELECT id FROM items WHERE id = $1 AND NOT is_closed FOR SHARE
             RETURNING id, created_at
             """,
             item_id,
@@ -38,10 +42,50 @@ async def enqueue(item_id: int) -> PendingTask:
 
 
 async def get_task(task_id: int) -> TaskResult | None:
-    async with connect() as db:
+    cache = PredictionCache()
+    key = cache.key("task", task_id)
+    cached = await cache.get(key)
+    if cached is not None:
+        return TaskResult.model_validate_json(cached)
+    async with connect() as db, db.transaction():
         row = await db.fetchrow(
             """SELECT id AS task_id, status, is_violation, error_message
-               FROM moderation_results WHERE id = $1""",
+               FROM moderation_results WHERE id = $1 FOR SHARE""",
             task_id,
         )
-        return TaskResult(**row) if row else None
+        if row is None:
+            return None
+        result = TaskResult(**row)
+        await cache.set(key, result.model_dump_json())
+        return result
+
+
+async def predict_item(item_id: int, service: ModerationService) -> bool:
+    cache = PredictionCache()
+    key = cache.key("item", item_id)
+    cached = await cache.get(key)
+    if cached is not None:
+        return cached == "true"
+    async with connect() as db, db.transaction():
+        listing = await ItemRepository(db).get_for_prediction(item_id)
+        if listing is None:
+            raise ItemNotFoundError
+        decision = await asyncio.to_thread(service.predict, listing)
+        await cache.set(key, json.dumps(decision))
+        return decision
+
+
+async def close_item(item_id: int) -> None:
+    cache = PredictionCache()
+    async with connect() as db, db.transaction():
+        updated = await db.fetchval(
+            "UPDATE items SET is_closed = TRUE WHERE id = $1 RETURNING id", item_id
+        )
+        if updated is None:
+            raise ItemNotFoundError
+        tasks = await db.fetch(
+            "DELETE FROM moderation_results WHERE item_id = $1 RETURNING id", item_id
+        )
+        await cache.delete(
+            cache.key("item", item_id), *(cache.key("task", row["id"]) for row in tasks)
+        )

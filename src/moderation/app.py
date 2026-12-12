@@ -18,6 +18,7 @@ class ModerationApp(FastAPI):
         for path, method in (
             ("/predict", "post"),
             ("/simple_predict", "get"),
+            ("/close", "post"),
             ("/async_predict", "post"),
             ("/moderation_result/{task_id}", "get"),
         ):

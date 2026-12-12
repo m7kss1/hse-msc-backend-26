@@ -3,9 +3,9 @@ requires = ["hatchling>=1.27,<2"]
 build-backend = "hatchling.build"
 
 [project]
-name = "homework-04-moderation"
+name = "homework-05-moderation"
 version = "0.1.0"
-description = "ДЗ 4: сервис модерации объявлений на FastAPI и PostgreSQL"
+description = "ДЗ 5: сервис модерации объявлений на FastAPI и PostgreSQL"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
@@ -14,6 +14,7 @@ dependencies = [
     "fastapi[standard]>=0.115,<1",
     "psycopg2-binary>=2.9,<3",
     "pydantic>=2.10,<3",
+    "redis>=6,<8",
     "yandex-pgmigrate>=1,<2",
 ]
 
@@ -40,9 +41,10 @@ packages = ["src/moderation"]
 entrypoint = "main:app"
 
 [tool.pytest.ini_options]
+markers = ["integration: tests using PostgreSQL or Redis"]
 testpaths = ["tests"]
 asyncio_default_fixture_loop_scope = "function"
-addopts = "-ra --strict-config --strict-markers --cov=moderation --cov-branch --cov-report=term-missing --cov-fail-under=100"
+addopts = "-ra --strict-config --strict-markers --cov=moderation --cov-branch --cov-report=term-missing"
 
 [tool.coverage.run]
 source = ["moderation"]

@@ -4,7 +4,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, Path, Query, status
 from pydantic import BeforeValidator
 
 from moderation.api.dependencies import get_moderation_service
-from moderation.api.errors import ItemNotFoundError, TaskNotFoundError
+from moderation.api.errors import TaskNotFoundError
 from moderation.api.schemas import (
     ErrorResponse,
     PendingTask,
@@ -13,9 +13,7 @@ from moderation.api.schemas import (
     TaskResult,
 )
 from moderation.audit import audit_prediction
-from moderation.database import connect
-from moderation.repositories.items import ItemRepository
-from moderation.repositories.tasks import enqueue, get_task
+from moderation.repositories.tasks import close_item, enqueue, get_task, predict_item
 from moderation.services.moderation import ModerationService
 
 router = APIRouter()
@@ -76,13 +74,7 @@ async def simple_predict(
     background_tasks: BackgroundTasks,
     service: Annotated[ModerationService, Depends(get_moderation_service)],
 ) -> bool:
-    async with connect() as connection:
-        listing = await ItemRepository(connection).get_for_prediction(item_id)
-
-    if listing is None:
-        raise ItemNotFoundError
-
-    result = service.predict(listing)
+    result = await predict_item(item_id, service)
     background_tasks.add_task(audit_prediction, item_id, result, "/simple_predict")
     return result
 
@@ -108,3 +100,15 @@ async def moderation_result(
     if result is None:
         raise TaskNotFoundError
     return result
+
+
+@router.post(
+    "/close",
+    tags=["Moderation"],
+    status_code=204,
+    responses={400: {"model": ErrorResponse}, 404: {"model": ErrorResponse}},
+)
+async def close(
+    item_id: Annotated[int, BeforeValidator(int), Query(gt=0, le=2_147_483_647)],
+) -> None:
+    await close_item(item_id)

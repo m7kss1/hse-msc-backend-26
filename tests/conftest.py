@@ -1,5 +1,6 @@
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import replace
+from uuid import uuid4
 
 import pytest
 import pytest_asyncio
@@ -110,3 +111,13 @@ async def stored_listing(
         )
     finally:
         await db_connection.execute("DELETE FROM items WHERE id = $1", item_id)
+
+
+@pytest.fixture(autouse=True)
+def model_delay(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("moderation.services.moderation.sleep", lambda seconds: None)
+
+
+@pytest.fixture(autouse=True)
+def cache_namespace(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("REDIS_PREFIX", f"moderation-test-{uuid4().hex}")

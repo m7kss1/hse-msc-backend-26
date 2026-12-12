@@ -4,7 +4,7 @@ from asyncpg import Connection, ForeignKeyViolationError
 from moderation.domain.models import Listing
 from moderation.repositories.items import ItemRepository
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.integration]
 
 
 async def test_create_user(db_connection: Connection, seller_id: int) -> None:

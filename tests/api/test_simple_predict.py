@@ -8,6 +8,7 @@ from httpx import AsyncClient
 from moderation.domain.models import Listing
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("is_verified_seller", "images_qty", "expected"),
@@ -24,6 +25,7 @@ async def test_simple_predict_returns_json_boolean(
     assert response.text == str(expected).lower()
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_simple_predict_unknown_item(
     async_client: AsyncClient, db_connection: Connection, stored_listing: Listing
@@ -55,7 +57,7 @@ async def test_simple_predict_unknown_item(
     ],
 )
 def test_invalid_item_id(client: TestClient, query: str) -> None:
-    with patch("moderation.api.routes.connect") as connect:
+    with patch("moderation.repositories.tasks.connect") as connect:
         response = client.get(f"/simple_predict{query}")
 
     assert response.status_code == 400

@@ -1,1 +1,2 @@
 aiokafka>=0.12,<1
+redis>=6,<8

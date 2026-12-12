@@ -43,11 +43,11 @@ jobs:
       - name: Check types
         run: uv run --no-sync mypy
 
-      - name: Start PostgreSQL
+      - name: Start dependencies
         run: docker compose up -d --wait
 
       - name: Apply database migrations
         run: uv run --no-sync pgmigrate -d db -t latest migrate
 
       - name: Run tests with branch coverage
-        run: uv run --no-sync pytest
+        run: uv run --no-sync pytest --cov-fail-under=100

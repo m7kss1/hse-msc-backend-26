@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from moderation.api.dependencies import get_moderation_service
 from moderation.database import connect
+from moderation.repositories.cache import PredictionCache
 from moderation.repositories.items import ItemRepository
 from moderation.repositories.tasks import REQUEST_TOPIC
 
@@ -65,7 +66,7 @@ async def process(event: Event) -> None:
             listing = await ItemRepository(db).get_for_prediction(event.item_id)
             if listing is None:
                 raise PermanentModerationError("Объявление удалено")
-            result = get_moderation_service().predict(listing)
+            result = await asyncio.to_thread(get_moderation_service().predict, listing)
             updated = await db.fetchval(
                 """UPDATE moderation_results SET status = 'completed', is_violation = $3,
                    processed_at = now() WHERE id = $1 AND item_id = $2 AND status = 'pending'
@@ -76,6 +77,8 @@ async def process(event: Event) -> None:
             )
             if updated is None:
                 raise PermanentModerationError("Задача не найдена или уже завершена")
+            cache = PredictionCache()
+            await cache.delete(cache.key("task", event.task_id))
     except (
         OSError,
         PostgresConnectionError,
@@ -123,6 +126,8 @@ async def dead_letter(
                 task_id,
                 str(error),
             )
+            cache = PredictionCache()
+            await cache.delete(cache.key("task", task_id))
         await producer.send_and_wait(
             REQUEST_TOPIC + ".dlq", json.dumps(payload).encode(), key=record.key
         )
