@@ -1,3 +1,4 @@
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from os import getenv
@@ -234,3 +235,35 @@ async def test_monitor_metrics(record: MagicMock, db_connection: Connection) -> 
     assert snapshot["failed_last_hour"] == 1
     assert snapshot["pending_count"] == 0
     assert not snapshot["alert"]
+
+
+@pytest.mark.parametrize("lock_busy", [False, True])
+async def test_outbox_cleanup(db_connection: Connection, lock_busy: bool) -> None:
+    from jobs.outbox_cleanup import LOCK_NAME, cleanup
+
+    expired, recent, pending = uuid4(), uuid4(), uuid4()
+    await db_connection.execute(
+        """INSERT INTO outbox (event_id, topic, key, payload, created_at, published_at)
+           SELECT id, 'moderation.requests', '1', '{}', now() - interval '3 days', published
+           FROM (VALUES ($1::uuid, now() - interval '25 hours'),
+                        ($2::uuid, now() - interval '23 hours'), ($3::uuid, NULL))
+                AS v(id, published)""",
+        expired,
+        recent,
+        pending,
+    )
+    await db_connection.execute(
+        """INSERT INTO processed_events (event_id, processed_at)
+           VALUES ($1, now() - interval '8 days'), ($2, now() - interval '6 days')""",
+        expired,
+        recent,
+    )
+    if lock_busy:
+        await db_connection.execute("SELECT pg_advisory_lock(hashtextextended($1, 0))", LOCK_NAME)
+    async with asyncio.timeout(3):
+        await cleanup()
+    expected = {recent, expired} if lock_busy else {recent}
+    processed = await db_connection.fetch("SELECT event_id FROM processed_events")
+    outbox = await db_connection.fetch("SELECT event_id FROM outbox")
+    assert {row["event_id"] for row in processed} == expected
+    assert {row["event_id"] for row in outbox} == expected | {pending}
