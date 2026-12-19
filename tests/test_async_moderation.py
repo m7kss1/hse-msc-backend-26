@@ -13,11 +13,13 @@ from asyncpg import Connection, UniqueViolationError
 from httpx import AsyncClient
 
 from jobs import moderation_worker as worker
-from jobs.outbox_relay import publish_next
-from moderation.database import DEFAULT_DATABASE_URL, connect
+from jobs.outbox_relay import publish_next, report_outbox
+from moderation.database import connect
 from moderation.domain.models import Listing
 from moderation.repositories.tasks import REQUEST_TOPIC, enqueue
-from moderation.services.moderation import ModerationService
+from moderation.services.moderation import ModelError, ModerationService
+from moderation.settings import DEFAULT_DATABASE_URL
+from tests.conftest import sample
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration]
 
@@ -96,6 +98,9 @@ async def test_missing_and_invalid(async_client: AsyncClient) -> None:
 
 
 async def test_relay(record: MagicMock, db_connection: Connection) -> None:
+    await report_outbox()
+    assert sample("outbox_unpublished") == 1
+    assert sample("outbox_oldest_unpublished_age_seconds") >= 0
     producer = AsyncMock()
     producer.send_and_wait.side_effect = TimeoutError()
     with pytest.raises(TimeoutError):
@@ -107,6 +112,8 @@ async def test_relay(record: MagicMock, db_connection: Connection) -> None:
     assert await db_connection.fetchval(
         "SELECT published_at FROM outbox WHERE key=$1", record.key.decode()
     )
+    await report_outbox()
+    assert sample("outbox_unpublished") == sample("outbox_oldest_unpublished_age_seconds") == 0
 
 
 @pytest.mark.parametrize(
@@ -118,6 +125,7 @@ async def test_relay(record: MagicMock, db_connection: Connection) -> None:
         (0, True, "failed", 1),
     ],
 )
+@pytest.mark.parametrize("error", [TimeoutError("timeout"), ModelError("failure")])
 async def test_worker(
     record: MagicMock,
     db_connection: Connection,
@@ -125,9 +133,18 @@ async def test_worker(
     deleted: bool,
     status: str,
     attempts: int,
+    error: Exception,
     async_client: AsyncClient,
 ) -> None:
     event = worker.Event.model_validate_json(record.value)
+    counters = {
+        "retries": ("moderation_retries_total", {}),
+        "dlq": ("moderation_dlq_total", {}),
+        "e2e": ("moderation_task_e2e_seconds_count", {}),
+        status: ("moderation_messages_total", {"status": status}),
+        "duplicate": ("moderation_messages_total", {"status": "duplicate"}),
+    }
+    before = {key: sample(name, **labels) for key, (name, labels) in counters.items()}
     path = f"/moderation_result/{event.task_id}"
     assert (await async_client.get(path)).json() == {
         "task_id": event.task_id,
@@ -143,7 +160,7 @@ async def test_worker(
     consumer.commit = AsyncMock()
     with (
         patch.object(
-            ModerationService, "predict", side_effect=[TimeoutError("timeout")] * failures + [True]
+            ModerationService, "predict", side_effect=[error] * failures + [True]
         ) as predict,
         patch("jobs.moderation_worker.asyncio.sleep", new_callable=AsyncMock) as sleep,
     ):
@@ -152,6 +169,14 @@ async def test_worker(
     assert sleep.await_count == attempts - 1
     assert consumer.commit.await_count == 2
     assert consumer.commit.await_args.args == ({(record.topic, record.partition): 9},)
+    delta = {key: sample(name, **labels) - before[key] for key, (name, labels) in counters.items()}
+    assert delta == {
+        "retries": attempts - 1,
+        "dlq": int(status == "failed"),
+        "e2e": 1,
+        status: 1,
+        "duplicate": 1,
+    }
     result = (await async_client.get(path)).json()
     assert result["status"] == status
     if status == "completed":

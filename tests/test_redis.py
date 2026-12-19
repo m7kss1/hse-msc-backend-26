@@ -6,6 +6,7 @@ from moderation.repositories.cache import RESULT_TTL_SECONDS, PredictionCache
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("resources")
 async def test_storage_round_trip_and_ttl() -> None:
     cache = PredictionCache()
     key = cache.key("item", 5)

@@ -4,7 +4,7 @@ setup:
 	uv sync --locked
 
 dev:
-	uv run fastapi dev
+	uv run fastapi dev --host 0.0.0.0
 
 test:
 	uv run pytest --cov-fail-under=100

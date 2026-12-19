@@ -1,0 +1,26 @@
+groups:
+  - name: simple-predict-slo
+    rules:
+      - record: simple_predict:error_ratio:rate5m
+        expr: |
+          sum(rate(http_requests_total{job="api", path="/simple_predict", status=~"5.."}[5m]))
+          /
+          sum(rate(http_requests_total{job="api", path="/simple_predict"}[5m]))
+
+      - record: simple_predict:error_ratio:rate1h
+        expr: |
+          sum(rate(http_requests_total{job="api", path="/simple_predict", status=~"5.."}[1h]))
+          /
+          sum(rate(http_requests_total{job="api", path="/simple_predict"}[1h]))
+
+      - alert: SimplePredictErrorBudgetBurn
+        expr: |
+          simple_predict:error_ratio:rate1h > (14.4 * 0.005)
+          and
+          simple_predict:error_ratio:rate5m > (14.4 * 0.005)
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "/simple_predict сжигает бюджет ошибок в 14.4 раза быстрее нормы"
+          description: "Доля 5xx за 1 час {{ $value | humanizePercentage }}, при такой скорости месячный бюджет закончится за 2 дня"

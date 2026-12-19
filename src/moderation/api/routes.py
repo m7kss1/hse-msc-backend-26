@@ -14,7 +14,7 @@ from moderation.api.schemas import (
 )
 from moderation.audit import audit_prediction
 from moderation.repositories.tasks import close_item, enqueue, get_task, predict_item
-from moderation.services.moderation import ModerationService
+from moderation.services.moderation import ModerationService, run_model
 
 router = APIRouter()
 
@@ -39,14 +39,15 @@ async def root() -> dict[str, str]:
         200: {"description": "Результат модерации: true при наличии нарушений"},
         400: {"model": ErrorResponse, "description": "Невалидный запрос"},
         500: {"model": ErrorResponse, "description": "Внутренняя ошибка сервиса"},
+        503: {"model": ErrorResponse, "description": "Модель не ответила вовремя"},
     },
 )
-def predict(
+async def predict(
     payload: PredictRequest,
     background_tasks: BackgroundTasks,
     service: Annotated[ModerationService, Depends(get_moderation_service)],
 ) -> bool:
-    result = service.predict(payload.to_domain())
+    result = await run_model(service, payload.to_domain())
     background_tasks.add_task(audit_prediction, payload.item_id, result, "/predict")
     return result
 
@@ -63,6 +64,10 @@ def predict(
         400: {"model": ErrorResponse, "description": "Невалидный запрос"},
         404: {"model": ErrorResponse, "description": "Объявление не найдено"},
         500: {"model": ErrorResponse, "description": "Внутренняя ошибка сервиса"},
+        503: {
+            "model": ErrorResponse,
+            "description": "Модель не ответила вовремя или база данных перегружена",
+        },
     },
 )
 async def simple_predict(

@@ -1,19 +1,18 @@
-import asyncio
 import json
 from uuid import uuid4
 
 from moderation.api.errors import ItemNotFoundError
 from moderation.api.schemas import PendingTask, TaskResult
-from moderation.database import connect
+from moderation.database import acquire
 from moderation.repositories.cache import PredictionCache
 from moderation.repositories.items import ItemRepository
-from moderation.services.moderation import ModerationService
+from moderation.services.moderation import ModerationService, run_model
 
 REQUEST_TOPIC = "moderation.requests"
 
 
 async def enqueue(item_id: int) -> PendingTask:
-    async with connect() as db, db.transaction():
+    async with acquire() as db, db.transaction():
         row = await db.fetchrow(
             """
             INSERT INTO moderation_results (item_id)
@@ -47,7 +46,7 @@ async def get_task(task_id: int) -> TaskResult | None:
     cached = await cache.get(key)
     if cached is not None:
         return TaskResult.model_validate_json(cached)
-    async with connect() as db, db.transaction():
+    async with acquire() as db, db.transaction():
         row = await db.fetchrow(
             """SELECT id AS task_id, status, is_violation, error_message
                FROM moderation_results WHERE id = $1 FOR SHARE""",
@@ -66,18 +65,23 @@ async def predict_item(item_id: int, service: ModerationService) -> bool:
     cached = await cache.get(key)
     if cached is not None:
         return cached == "true"
-    async with connect() as db, db.transaction():
+    async with acquire() as db:
         listing = await ItemRepository(db).get_for_prediction(item_id)
-        if listing is None:
-            raise ItemNotFoundError
-        decision = await asyncio.to_thread(service.predict, listing)
-        await cache.set(key, json.dumps(decision))
-        return decision
+    if listing is None:
+        raise ItemNotFoundError
+    decision = await run_model(service, listing)
+    await cache.set(key, json.dumps(decision))
+    async with acquire() as db:
+        closed = await db.fetchval("SELECT is_closed FROM items WHERE id = $1", item_id)
+    if closed is not False:
+        await cache.delete(key)
+        raise ItemNotFoundError
+    return decision
 
 
 async def close_item(item_id: int) -> None:
     cache = PredictionCache()
-    async with connect() as db, db.transaction():
+    async with acquire() as db, db.transaction():
         updated = await db.fetchval(
             "UPDATE items SET is_closed = TRUE WHERE id = $1 RETURNING id", item_id
         )

@@ -57,19 +57,19 @@ async def test_simple_predict_unknown_item(
     ],
 )
 def test_invalid_item_id(client: TestClient, query: str) -> None:
-    with patch("moderation.repositories.tasks.connect") as connect:
+    with patch("moderation.repositories.tasks.acquire") as acquire:
         response = client.get(f"/simple_predict{query}")
 
     assert response.status_code == 400
     assert response.json()["code"] == "validation_error"
     assert response.json()["details"][0]["loc"] == ["query", "item_id"]
-    connect.assert_not_called()
+    acquire.assert_not_called()
 
 
 def test_simple_predict_openapi_contract(client: TestClient) -> None:
     operation = client.get("/openapi.json").json()["paths"]["/simple_predict"]["get"]
 
-    assert set(operation["responses"]) == {"200", "400", "404", "500"}
+    assert set(operation["responses"]) == {"200", "400", "404", "500", "503"}
     assert (
         operation["responses"]["200"]["content"]["application/json"]["schema"]["type"] == "boolean"
     )

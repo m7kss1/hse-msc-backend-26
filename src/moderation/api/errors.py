@@ -37,6 +37,22 @@ async def not_found_handler(request: Request, exc: NotFoundError) -> JSONRespons
     return JSONResponse(status_code=status.HTTP_404_NOT_FOUND, content=exc.response.model_dump())
 
 
+async def model_timeout_handler(request: Request, exc: Exception) -> JSONResponse:
+    error = ErrorResponse(
+        code="model_timeout",
+        message="Модель не ответила вовремя. Результат можно получить через /async_predict.",
+    )
+    return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content=error.model_dump())
+
+
+async def database_unavailable_handler(request: Request, exc: Exception) -> JSONResponse:
+    logger.warning("PostgreSQL недоступен: %s", exc)
+    error = ErrorResponse(
+        code="database_unavailable", message="База данных перегружена, повторите запрос позже."
+    )
+    return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content=error.model_dump())
+
+
 async def internal_error_handler(request: Request, exc: Exception) -> JSONResponse:
     logger.error(
         "Unhandled error during %s %s",

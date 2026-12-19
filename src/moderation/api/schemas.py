@@ -52,7 +52,14 @@ class ValidationIssue(BaseModel):
 
 
 class ErrorResponse(BaseModel):
-    code: Literal["validation_error", "internal_error", "item_not_found", "task_not_found"]
+    code: Literal[
+        "validation_error",
+        "internal_error",
+        "item_not_found",
+        "task_not_found",
+        "model_timeout",
+        "database_unavailable",
+    ]
     message: str
     details: list[ValidationIssue] = Field(default_factory=list)
 
@@ -72,3 +79,8 @@ class TaskResult(BaseModel):
     status: Literal["pending", "completed", "failed"]
     is_violation: bool | None
     error_message: str | None
+
+
+class HealthStatus(BaseModel):
+    status: Literal["ok", "degraded", "unavailable"]
+    checks: dict[str, Literal["ok", "unavailable"]]

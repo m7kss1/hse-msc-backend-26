@@ -8,10 +8,12 @@ from asyncpg import Connection
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
+from prometheus_client import REGISTRY
 
-from moderation.app import create_app
-from moderation.database import connect
+from moderation.app import create_app, lifespan
+from moderation.database import close_pool, connect, open_pool
 from moderation.domain.models import Listing
+from moderation.repositories.cache import close_cache, open_cache
 from moderation.repositories.items import ItemRepository
 from moderation.repositories.users import UserRepository
 
@@ -55,8 +57,22 @@ def listing() -> Listing:
 
 @pytest_asyncio.fixture
 async def async_client(app: FastAPI) -> AsyncIterator[AsyncClient]:
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with (
+        lifespan(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+    ):
         yield client
+
+
+@pytest_asyncio.fixture
+async def resources() -> AsyncIterator[None]:
+    await open_pool()
+    open_cache()
+    try:
+        yield
+    finally:
+        await close_cache()
+        await close_pool()
 
 
 @pytest_asyncio.fixture
@@ -115,9 +131,15 @@ async def stored_listing(
 
 @pytest.fixture(autouse=True)
 def model_delay(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("moderation.services.moderation.sleep", lambda seconds: None)
+    monkeypatch.setenv("MODEL_DELAY_MIN_S", "0")
+    monkeypatch.setenv("MODEL_DELAY_MAX_S", "0")
+    monkeypatch.setenv("MODEL_FAILURE_RATE", "0")
 
 
 @pytest.fixture(autouse=True)
 def cache_namespace(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("REDIS_PREFIX", f"moderation-test-{uuid4().hex}")
+
+
+def sample(name: str, **labels: str) -> float:
+    return REGISTRY.get_sample_value(name, labels) or 0.0

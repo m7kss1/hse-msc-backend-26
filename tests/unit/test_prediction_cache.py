@@ -14,12 +14,12 @@ async def test_cached_item_skips_lookup_and_model() -> None:
     with (
         patch.object(PredictionCache, "get", return_value="false") as read,
         patch.object(PredictionCache, "set") as write,
-        patch("moderation.repositories.tasks.connect") as connect,
+        patch("moderation.repositories.tasks.acquire") as acquire,
     ):
         assert await predict_item(42, service) is False
     read.assert_awaited_once_with(key)
     write.assert_not_awaited()
-    connect.assert_not_called()
+    acquire.assert_not_called()
     service.predict.assert_not_called()
 
 
@@ -33,15 +33,15 @@ async def test_task_cache_aside(cached: bool) -> None:
             PredictionCache, "get", return_value=task.model_dump_json() if cached else None
         ) as read,
         patch.object(PredictionCache, "set") as write,
-        patch("moderation.repositories.tasks.connect") as connect,
+        patch("moderation.repositories.tasks.acquire") as acquire,
     ):
         db = MagicMock()
         db.fetchrow = AsyncMock(return_value=task.model_dump())
-        connect.return_value.__aenter__.return_value = db
+        acquire.return_value.__aenter__.return_value = db
         assert await get_task(7) == task
     read.assert_awaited_once_with(key)
     if cached:
-        connect.assert_not_called()
+        acquire.assert_not_called()
         write.assert_not_awaited()
     else:
         db.fetchrow.assert_awaited_once()

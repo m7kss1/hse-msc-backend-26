@@ -14,7 +14,7 @@ def test_openapi_matches_actual_contract(client: TestClient) -> None:
     assert response.status_code == 200
     schema = response.json()
     operation = schema["paths"]["/predict"]["post"]
-    assert set(operation["responses"]) == {"200", "400", "500"}
+    assert set(operation["responses"]) == {"200", "400", "500", "503"}
     assert (
         operation["responses"]["200"]["content"]["application/json"]["schema"]["type"] == "boolean"
     )
