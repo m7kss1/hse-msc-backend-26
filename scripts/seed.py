@@ -4,11 +4,12 @@ import json
 import random
 from pathlib import Path
 
-from moderation.database import connect
+from moderation.clients.postgres.client import connect
+from moderation.settings import Settings
 
 
 async def seed(count: int, output: Path) -> list[int]:
-    async with connect() as db, db.transaction():
+    async with connect(Settings.from_env().database_url) as db, db.transaction():
         sellers = await db.fetch(
             """INSERT INTO users (first_name, last_name, is_verified, violations_qty)
                SELECT 'Продавец', 'Тестовый', random() < 0.3, 0 FROM generate_series(1, $1)
@@ -17,7 +18,7 @@ async def seed(count: int, output: Path) -> list[int]:
         )
         seller_ids = [row["id"] for row in sellers]
         rows = await db.fetch(
-            """INSERT INTO items (seller_id, name, description, category, images_qty)
+            """INSERT INTO advertisements (seller_id, name, description, category, images_qty)
                SELECT seller, 'Объявление ' || n, 'Описание объявления ' || n,
                       1 + n % 20, images
                FROM unnest($1::int[], $2::int[]) WITH ORDINALITY AS t(seller, images, n)

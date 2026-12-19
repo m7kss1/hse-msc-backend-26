@@ -1,75 +1,135 @@
-# Homework 6
+# Сервис модерации объявлений
 
-Сервис модерации объявлений на FastAPI, PostgreSQL, Redis и Kafka, Python 3.12 и uv.
-В этом ДЗ добавлены метрики Prometheus, дашборд Grafana, SLO с алертом по burn rate,
-таймауты, деградация при отказе зависимостей и нагрузочный тест на k6
+Итоговый проект курса «Основы backend-разработки». Сервис проверяет объявления на нарушения
+синхронно через HTTP и асинхронно через Kafka. Внутри FastAPI, PostgreSQL, Redpanda, Redis,
+Prometheus и Grafana, Python 3.12 и uv
 
-## Запуск
+Короткий скринкаст с демонстрацией лежит в [docs/screencast.webm](docs/screencast.webm).
+В нём HTTP API, сообщение в Kafka с заголовком `trace_id`, обработка воркером, результат
+модерации, кэш в Redis, метрики Prometheus и дашборд Grafana
+
+## Архитектура
+
+```text
+src/moderation/
+├── app.py                 фабрика FastAPI, lifespan, middleware
+├── container.py           сборка клиентов, репозиториев и сервисов
+├── settings.py            настройки из переменных окружения
+├── routes/                HTTP обработчики, зависимости, обработчики ошибок
+├── services/              бизнес-логика, модель, bulkhead, задачи, аудит
+├── repositories/          работа с данными PostgreSQL и Redis
+├── models/                доменные модели, схемы API, события Kafka
+├── clients/
+│   ├── postgres/          пул asyncpg с таймаутом ожидания соединения
+│   ├── redis/             клиент Redis с таймаутами
+│   └── kafka/             producer, consumer и заголовки trace_id
+├── workers/               воркер модерации и outbox relay
+├── jobs/                  cron задачи мониторинга и очистки
+└── observability/         метрики, middleware, JSON логи, trace_id
+db/migrations/             миграции pgmigrate
+observability/             конфиги Prometheus и Grafana, дашборд
+load/                      сценарий k6
+scripts/seed.py            наполнение базы для нагрузки
+tests/unit/                unit-тесты без PostgreSQL и Redis
+tests/integration/         интеграционные тесты
+```
+
+Обработчики в `routes` только разбирают запрос и вызывают сервис. Сервисы `PredictionService`
+и `TaskService` управляют транзакциями и кэшем, а SQL лежит в репозиториях, по одному на
+таблицу. Redis закрыт за `PredictionCache`, сам клиент лежит в `clients/redis`. Все внешние
+зависимости создаются в `Container` из `Settings`, API получает их через `app.state`, а
+воркер и relay собирают свои экземпляры при старте
+
+Асинхронный сценарий выглядит так. `POST /async_predict` в одной транзакции создаёт строку
+в `moderation_results` и событие в `outbox` вместе с `trace_id`. Relay забирает событие через
+`FOR UPDATE SKIP LOCKED`, публикует в `moderation.requests` с заголовком `trace_id` и отмечает
+строку отправленной. Воркер читает сообщение, по `processed_events` отсекает дубликаты,
+вызывает модель без занятого соединения с базой и в одной транзакции отмечает событие
+обработанным и сохраняет результат. Временные ошибки повторяются три раза с exponential
+backoff и jitter, остальное уходит в `moderation.requests.dlq`
+
+## Запуск окружения
 
 ```bash
 uv sync --locked
 docker compose up -d --wait
-uv run pgmigrate -d db -t latest migrate
 docker/redpanda/create_topics.sh
+uv run pgmigrate -d db -t latest migrate
 uv run python -m scripts.seed
-mkdir -p logs
 ```
 
-Из корня проекта запустите в трёх терминалах по одному процессу
+`docker compose` поднимает PostgreSQL на `5435`, Redpanda на `9092`, Redpanda Console на
+http://localhost:8080, Redis на `6379`, Prometheus на http://localhost:9090 и Grafana на
+http://localhost:3000. Скрипт `scripts.seed` создаёт 1000 объявлений и пишет их идентификаторы
+в `load/items.json` для k6. Те же команды есть в `Makefile`
+
+## Запуск сервиса, relay и воркеров
+
+Каждый процесс в отдельном терминале из корня проекта
 
 ```bash
 uv run fastapi dev --host 0.0.0.0
-uv run python -m jobs.outbox_relay
-uv run python -m jobs.moderation_worker
+uv run python -m moderation.workers.outbox_relay
+uv run python -m moderation.workers.moderation_worker
 ```
 
-API отдаёт метрики на `:8000/metrics`, воркер на `:8001`, relay на `:8002`. Prometheus
-работает в контейнере и ходит к процессам через `host.docker.internal`, поэтому API нужно
-слушать на `0.0.0.0`. Prometheus доступен на http://localhost:9090, Grafana на
-http://localhost:3000. Дашборд `Moderation service` и источник данных подключаются
-через provisioning, руками ничего создавать не надо
+API слушает `0.0.0.0`, потому что Prometheus в контейнере ходит к процессам через
+`host.docker.internal`. Метрики API на `:8000/metrics`, воркера на `:8001`, relay на `:8002`.
+Документация API на http://127.0.0.1:8000/docs
 
-Relay и воркер подключаются к брокеру по адресу `localhost:9092`. Его можно изменить
-через `KAFKA_BROKERS`. Redpanda Console доступна по адресу http://localhost:8080
-
-Нагрузочный тест запускается в Docker. Скрипт `scripts.seed` создаёт 1000 объявлений
-и пишет их идентификаторы в `load/items.json`, k6 выбирает из них случайные
+Воркеров можно запустить несколько, они делят партиции топика внутри одной consumer group
+`moderation-worker`. У топика три партиции, так что полезно до трёх воркеров. Второму воркеру
+нужен свой порт метрик, Prometheus уже собирает `:8003`
 
 ```bash
-docker compose run --rm k6 run -e RATE=100 -e DURATION=2m /scripts/k6.js
+METRICS_PORT=8003 uv run python -m moderation.workers.moderation_worker
 ```
 
-После активации `.venv` можно запускать `pgmigrate` и `fastapi dev` напрямую.
-Сервис подключается к локальной базе `hw` на порту `5435`. Адрес подключения можно
-переопределить переменной `DATABASE_URL`
+При старте каждый воркер пишет в лог назначенные ему партиции. Воркер и relay
+останавливаются по `SIGINT` и `SIGTERM` без потери работы. Воркер перестаёт брать новые
+сообщения, дорабатывает текущее вместе с ретраями, коммитит offset и закрывает consumer,
+producer и пул. Сообщения, которые были прочитаны, но не начаты, остаются без коммита и
+придут снова. Пример из [docs/graceful_shutdown.jsonl](docs/graceful_shutdown.jsonl), модель
+думала 3 секунды, сигнал пришёл через полсекунды после начала
 
-Документация API http://127.0.0.1:8000/docs
+```text
+22:04:34.872 Сообщение получено
+22:04:35.567 Получен сигнал остановки, дорабатываем текущее сообщение
+22:04:37.907 Результат модерации сохранён
+22:04:37.908 Сообщение обработано
+22:04:37.919 Воркер остановлен
+```
 
-## Настройки
-
-| Переменная | По умолчанию | Что делает |
-| --- | --- | --- |
-| `MODEL_DELAY_MIN_S` | `0.1` | нижняя граница случайной задержки модели |
-| `MODEL_DELAY_MAX_S` | `6` | верхняя граница задержки модели |
-| `MODEL_FAILURE_RATE` | `0` | доля вызовов модели, которые падают с `ModelError` |
-| `MODEL_TIMEOUT_S` | `3` | сколько ждём модель в API и воркере |
-| `DB_POOL_MAX_SIZE` | `10` | размер пула соединений с PostgreSQL |
-| `DB_ACQUIRE_TIMEOUT_S` | `0.5` | сколько ждём свободное соединение из пула |
-| `REDIS_TIMEOUT_S` | `0.2` | таймаут подключения и операций Redis |
-| `METRICS_PORT` | `8001`, `8002` | порт метрик воркера и relay |
-
-С настройками по умолчанию сервис ведёт себя как в ДЗ5, кроме ответов дольше
-`MODEL_TIMEOUT_S`. Для нагрузочных тестов задержку модели уменьшаем
+## Cron задачи
 
 ```bash
-MODEL_DELAY_MIN_S=0.05 MODEL_DELAY_MAX_S=0.3 uv run fastapi dev --host 0.0.0.0
+uv run python -m moderation.jobs.moderation_monitor
+uv run python -m moderation.jobs.outbox_cleanup
 ```
+
+Мониторинг раз в пять минут пишет в `logs/moderation_monitor.log` число задач в `pending`,
+возраст самой старой из них, число упавших за час, размер и возраст outbox. Если задача висит
+дольше 10 минут, в записи `alert: true`. Параллельный запуск блокирует `flock`
+
+Очистка раз в сутки удаляет опубликованные события outbox старше суток и записи
+`processed_events` старше семи дней. Защита от параллельного запуска сделана через
+`pg_try_advisory_lock`, второй экземпляр сразу выходит. Для установки замените
+`/opt/moderation` в `src/moderation/jobs/crontab.example` путём к проекту и добавьте обе
+строки в `crontab -e`
 
 ## API
 
-`GET /` возвращает `{"message": "Hello World"}`
+| Ручка | Что делает |
+| --- | --- |
+| `POST /predict` | проверяет объявление из тела запроса |
+| `GET /simple_predict?item_id=` | проверяет объявление из PostgreSQL с кэшем в Redis |
+| `POST /async_predict` | создаёт задачу модерации, возвращает `task_id` |
+| `GET /moderation_result/{task_id}` | статус задачи `pending`, `completed` или `failed` |
+| `POST /close?item_id=` | закрывает объявление и удаляет его результаты |
+| `GET /health/live`, `GET /health/ready` | проверки живости и готовности |
+| `GET /metrics` | метрики Prometheus |
 
-Пример JSON для `POST /predict`
+Пример тела для `POST /predict`
 
 ```json
 {
@@ -83,182 +143,173 @@ MODEL_DELAY_MIN_S=0.05 MODEL_DELAY_MAX_S=0.3 uv run fastapi dev --host 0.0.0.0
 }
 ```
 
-Все поля обязательны. Идентификаторы и категория принимают положительные целые числа,
-количество изображений должно быть целым числом от нуля. Название и описание не могут
-быть пустыми после удаления пробелов по краям. Типы проверяются строго,
-лишние поля и `null` не принимаются
-
-В ответе возвращается `true`, если есть нарушения, иначе `false`.
-Подтверждённый продавец всегда проходит проверку. Неподтверждённому
-нужно хотя бы одно изображение. Для примера выше вернётся `true`
-
-При успешной проверке возвращается статус `200`, при некорректном запросе `400`,
-при внутренней ошибке `500`. Тело ошибки содержит поля `code`, `message`, `details`
-
-`GET /simple_predict` принимает параметр `item_id` в строке запроса. При промахе кэша
-объявление и данные его продавца загружаются одним запросом к PostgreSQL. Результат проверки
-возвращается тем же JSON-значением `true` или `false`, что и в `POST /predict`.
-Некорректный идентификатор даёт `400`, отсутствующее объявление даёт `404`.
-Если модель не ответила за `MODEL_TIMEOUT_S` или в пуле нет свободного соединения,
-обе ручки предсказания отвечают `503`
+Все поля обязательны, типы проверяются строго, лишние поля и `null` не принимаются. Ответ это
+JSON `true`, если есть нарушения, иначе `false`. Подтверждённый продавец всегда проходит
+проверку, неподтверждённому нужно хотя бы одно изображение. Ошибки возвращаются с полями
+`code`, `message`, `details`. Некорректный запрос даёт `400`, отсутствующее объявление или
+задача `404`, внутренняя ошибка `500`, таймаут модели, перегрузка модели или нехватка
+соединений `503`
 
 ```bash
 curl 'http://127.0.0.1:8000/simple_predict?item_id=1'
-```
-
-## Данные
-
-Миграция создаёт таблицы `users` и `items`. Поле `items.seller_id` ссылается
-на `users.id`. `UserRepository.create` и `ItemRepository.create` возвращают
-идентификаторы созданных записей. Для ручной проверки можно создать пару записей
-через `docker compose exec postgres psql -U postgres -d hw`
-
-```sql
-WITH seller AS (
-    INSERT INTO users (first_name, last_name, is_verified, violations_qty)
-    VALUES ('Иван', 'Петров', FALSE, 0)
-    RETURNING id
-)
-INSERT INTO items (seller_id, name, description, category, images_qty)
-SELECT id, 'Велосипед', 'Городской велосипед', 3, 0 FROM seller
-RETURNING id;
-```
-
-Подставьте возвращённый `id` в запрос к `/simple_predict`. Для такого объявления
-ручка вернёт `true`
-
-## Фоновая модерация
-
-```bash
 curl -X POST http://127.0.0.1:8000/async_predict -H 'Content-Type: application/json' -d '{"item_id":1}'
 curl http://127.0.0.1:8000/moderation_result/1
-```
-
-В первом запросе укажите идентификатор существующего объявления. Для второго возьмите
-`task_id` из ответа. Задача и событие outbox создаются одной транзакцией. Relay публикует
-событие в `moderation.requests`, воркер сохраняет решение и подтверждает offset.
-Статус меняется с `pending` на `completed` с результатом в `is_violation` или на
-`failed` с причиной в `error_message`. Необработанные сообщения доступны в
-`moderation.requests.dlq`.
-
-Аудит-запись в `logs/predictions.jsonl` может потеряться при перезапуске сразу после
-ответа, поскольку BackgroundTasks выполняется в процессе API. Для модерации задача
-и событие сохраняются в PostgreSQL до ответа, поэтому обработка продолжится после перезапуска.
-
-Для запуска задач по расписанию замените `/opt/moderation` в `jobs/crontab.example` абсолютным путём
-к проекту и добавьте обе строки в `crontab -e`. Каждые пять минут скрипт пишет метрики
-в `logs/moderation_monitor.log`. Для разового запуска выполните
-`uv run python -m jobs.moderation_monitor`.
-
-Ежедневно в 03:00 по времени cron запускается `jobs.outbox_cleanup`. Скрипт удаляет
-опубликованные события outbox через сутки после публикации и записи `processed_events`
-старше семи дней. Если другой экземпляр уже держит замок PostgreSQL, скрипт сразу выходит.
-
-## Кэш предсказаний и закрытие объявления
-
-Redis доступен по `redis://localhost:6379/0`. Адрес задаёт переменная `REDIS_URL`.
-При первом запросе `GET /simple_predict` сервис загружает открытое объявление из PostgreSQL
-и вызывает модель с задержкой от 100 мс до 6 с. Повторный запрос берёт решение из Redis.
-Для `GET /moderation_result/{task_id}` кэшируется сохранённая в PostgreSQL задача
-целиком, включая статус. TTL обоих ключей 15 минут. При смене статуса воркер удаляет
-ключ задачи. Ручка `POST /predict` оценивает переданные в запросе данные.
-
-```bash
 curl -i -X POST 'http://127.0.0.1:8000/close?item_id=1'
 ```
 
-Закрытие возвращает `204`, отмечает объявление закрытым и удаляет все его результаты
-из PostgreSQL и Redis. Повторное закрытие также возвращает `204`. Для неизвестного
-идентификатора ответ `404`. После закрытия запросы модерации по этому `item_id`
-и запросы прежних результатов по `task_id` возвращают `404`.
+Каждый ответ содержит заголовок `X-Trace-Id`. Если клиент прислал свой `X-Trace-Id`
+из 8-64 символов латиницы, цифр и дефиса, сервис использует его
 
-## Метрики
+## Данные
 
-API считает `http_requests_total`, `http_request_duration_seconds` и
-`http_in_flight_requests` в ASGI middleware. В лейбле `path` лежит шаблон маршрута,
-например `/moderation_result/{task_id}`, а запросы мимо маршрутов пишутся как `unmatched`.
-Если обработчик упал, запрос считается с кодом `500`. Ручки `/metrics` и `/health/*`
-в эти метрики не попадают. Бакеты гистограмм описаны в `src/moderation/metrics.py`
+Миграции создают таблицы `users`, `advertisements`, `moderation_results`, `outbox` и
+`processed_events`. `advertisements.seller_id` ссылается на `users.id`. Для `/simple_predict`
+объявление и данные продавца читаются одним запросом с `JOIN`. В ранних ДЗ таблица
+называлась `items`, миграция `V004` переименовала её, а `V005` добавила `trace_id` в outbox
 
-Кроме RED метрик API отдаёт `model_predictions_total{result}`,
-`model_prediction_duration_seconds` и `cache_requests_total{result}`. Для разбора
-насыщения добавлены `db_pool_connections{state}`, `db_pool_acquire_seconds` и
-`moderation_process_cpu_seconds_total`. Последняя нужна потому, что стандартный
-`process_cpu_seconds_total` из `prometheus_client` есть только на Linux
+## Кэш
 
-Воркер отдаёт `moderation_messages_total{status}`, `moderation_retries_total`,
-`moderation_dlq_total` и `moderation_task_e2e_seconds`. Relay раз в пять секунд обновляет
-`outbox_unpublished` и `outbox_oldest_unpublished_age_seconds`. Идентификаторов в лейблах нет
+Результат `/simple_predict` хранится в Redis под ключом `moderation:item:{item_id}`, задача
+`/moderation_result` под `moderation:task:{task_id}`. TTL 15 минут, этого хватает на повторные
+запросы и не держит редко читаемые результаты долго. Перед базой всегда проверяется кэш, при
+промахе результат записывается. Воркер удаляет ключ задачи при смене статуса, `/close` удаляет
+ключ объявления и ключи всех его задач в той же транзакции, что и закрытие
 
-## Таймауты и деградация
+Соединение с PostgreSQL не держится, пока думает модель. Поэтому после записи в кэш сервис
+ещё раз проверяет, что объявление не закрыли за это время, и при закрытии удаляет ключ.
+По закону Литтла число занятых соединений равно RPS умноженному на время удержания.
+Если держать соединение 175 мс модели, пул из 10 соединений выдержит около 57 промахов
+в секунду, а при занятости на пару миллисекунд тысячи
 
-Вызов модели обёрнут в `asyncio.timeout(MODEL_TIMEOUT_S)`. При таймауте `/predict`
-и `/simple_predict` отвечают `503` с кодом `model_timeout` и подсказкой про
-`/async_predict`, а воркер считает таймаут временной ошибкой и повторяет по правилам ДЗ4.
-`ModelError` из fault injection в API даёт `500`, в воркере тоже повторяется
+## Настройки
 
-Redis используется как ускорение. У клиента заданы `socket_connect_timeout` и
-`socket_timeout` по 200 мс и выключены встроенные ретраи redis-py, которые по умолчанию
-ждут до нескольких секунд. Ошибка чтения или записи кэша пишется в лог, увеличивает
-`cache_requests_total{result="error"}`, и запрос идёт в PostgreSQL. Удаление ключей при
-закрытии объявления и смене статуса задачи ошибку не глотает, иначе в кэше останется
-устаревший результат. Проверка руками
+| Переменная | По умолчанию | Что делает |
+| --- | --- | --- |
+| `DATABASE_URL` | `postgresql://postgres:postgres@localhost:5435/hw` | адрес PostgreSQL |
+| `DB_POOL_MAX_SIZE` | `10` | размер пула соединений |
+| `DB_ACQUIRE_TIMEOUT_S` | `0.5` | ожидание свободного соединения |
+| `REDIS_URL` | `redis://localhost:6379/0` | адрес Redis |
+| `REDIS_TIMEOUT_S` | `0.2` | таймаут подключения и операций Redis |
+| `CACHE_TTL_S` | `900` | TTL кэша |
+| `KAFKA_BROKERS` | `localhost:9092` | адрес брокера |
+| `KAFKA_GROUP_ID` | `moderation-worker` | consumer group воркеров |
+| `MODEL_DELAY_MIN_S`, `MODEL_DELAY_MAX_S` | `0.1`, `6` | границы задержки модели |
+| `MODEL_FAILURE_RATE` | `0` | доля вызовов модели, которые падают с `ModelError` |
+| `MODEL_TIMEOUT_S` | `3` | сколько ждём модель |
+| `MODEL_MAX_CONCURRENCY` | `50` | одновременные вызовы модели в процессе |
+| `MODEL_QUEUE_TIMEOUT_S` | `0.1` | ожидание свободного места для модели |
+| `MODEL_RETRY_AFTER_S` | `1` | значение заголовка `Retry-After` |
+| `LOG_LEVEL` | `INFO` | уровень логов |
+| `METRICS_PORT` | `8001`, `8002` | порт метрик воркера и relay |
+
+## Таймауты, деградация и bulkhead
+
+Вызов модели ограничен `MODEL_TIMEOUT_S`. При таймауте `/predict` и `/simple_predict`
+отвечают `503` с кодом `model_timeout` и подсказкой про `/async_predict`. В воркере таймаут,
+`ModelError` и ошибки соединений считаются временными и повторяются
+
+Одновременных вызовов модели не больше `MODEL_MAX_CONCURRENCY`, это `asyncio.Semaphore`
+в `ModelRunner`. Если место не освободилось за `MODEL_QUEUE_TIMEOUT_S`, клиент сразу получает
+`503` с кодом `model_overloaded` и заголовком `Retry-After`. Число вызовов в работе видно
+в `model_in_flight`, отказы в `model_rejected_total`
+
+Redis используется как ускорение. У клиента таймауты по 200 мс и выключены встроенные ретраи
+redis-py, которые по умолчанию ждут до нескольких секунд. Ошибка чтения или записи кэша
+пишется в лог, увеличивает `cache_requests_total{result="error"}`, и запрос идёт в PostgreSQL.
+Удаление ключей ошибку не глотает, иначе в кэше останется устаревший результат.
+Ожидание соединения из пула PostgreSQL ограничено `DB_ACQUIRE_TIMEOUT_S`, после него
+клиент быстро получает `503` с кодом `database_unavailable`
 
 ```bash
 docker compose stop redis
 curl -i 'http://127.0.0.1:8000/simple_predict?item_id=1'
+curl http://127.0.0.1:8000/health/ready
 docker compose start redis
 ```
 
-Пока Redis остановлен, ручка отвечает `200` за время модели, после старта первый же
-запрос снова попадает в кэш без перезапуска сервиса
-
-Соединения с PostgreSQL берутся из пула `asyncpg`. Ожидание соединения ограничено
-`DB_ACQUIRE_TIMEOUT_S`, после него клиент получает `503` с кодом `database_unavailable`
-
-### Соединение и модель
-
-В ДЗ5 `/simple_predict` держал соединение и транзакцию всё время, пока думала модель.
-Теперь соединение берётся только на запрос объявления и короткую проверку
-`is_closed` после записи в кэш. Проверка нужна, чтобы закрытие объявления во время работы
-модели не оставило в Redis старый результат. Воркер тоже читает объявление в одном
-коротком запросе, вызывает модель без соединения и потом в отдельной транзакции
-отмечает событие обработанным и сохраняет результат
-
-По закону Литтла число занятых соединений равно RPS умноженному на время, пока соединение
-занято. Если держать соединение на время модели в 175 мс, пул из 10 соединений выдержит
-около 57 промахов кэша в секунду, а при таймауте в 3 секунды всего 3. Когда соединение
-занято на пару миллисекунд, тот же пул пропускает тысячи запросов, и в прогонах ниже
-в пуле одновременно было занято не больше одного соединения
-
-### Health checks
+Пока Redis остановлен, ручка отвечает `200`, а ready показывает `degraded`. После старта
+первый же запрос снова попадает в кэш без перезапуска сервиса
 
 `GET /health/live` никуда не ходит и всегда отвечает `200`. `GET /health/ready` проверяет
 PostgreSQL через `SELECT 1` и Redis через `PING` с таймаутом в секунду. Без PostgreSQL ответ
-`503`, без Redis `200` со статусом `degraded`
+`503`, без Redis `200` со статусом `degraded`. Health и `/metrics` не попадают в метрики `http_*`
 
 ```json
 {"status": "degraded", "checks": {"postgres": "ok", "redis": "unavailable"}}
 ```
 
-## SLO и алерт
+## Наблюдаемость
 
-SLO для `/simple_predict` описаны в [SLO.md](SLO.md). Алерт `SimplePredictErrorBudgetBurn`
-лежит в `observability/prometheus/alerts.yml` и срабатывает, когда доля `5xx` больше
-`14.4 * 0.5%` одновременно за 1 час и за 5 минут
+API считает RED метрики `http_requests_total`, `http_request_duration_seconds` и
+`http_in_flight_requests`. В лейбле `path` шаблон маршрута вроде
+`/moderation_result/{task_id}`, запросы мимо маршрутов пишутся как `unmatched`, упавший
+обработчик считается как `500`. Модель описывают `model_predictions_total{result}`,
+`model_prediction_duration_seconds`, `model_in_flight` и `model_rejected_total`, кэш
+`cache_requests_total{result}`. Для разбора насыщения есть `db_pool_connections{state}`,
+`db_pool_acquire_seconds` и `moderation_process_cpu_seconds_total`
 
-Для проверки API запускался с `MODEL_FAILURE_RATE=0.2`, а k6 ходил по 50 тысячам объявлений
-`uv run python -m scripts.seed --items 50000 --output load/items_50k.json`, чтобы кэш
-не прятал ошибки модели. Данные Prometheus перед этим были очищены
-`docker compose rm -sfv prometheus`, иначе в часовое окно попадают миллионы успешных
-запросов из нагрузочных прогонов
+Воркер отдаёт `moderation_messages_total{status}`, `moderation_retries_total`,
+`moderation_dlq_total` и `moderation_task_e2e_seconds`. Relay отдаёт `outbox_unpublished`,
+`outbox_oldest_unpublished_age_seconds` и `outbox_published_total`. Идентификаторов в лейблах нет
+
+Все процессы пишут структурированные JSON логи в stdout с полями `time`, `level`, `service`,
+`logger`, `trace_id`, `message` и дополнительными полями события. Логи uvicorn тоже в JSON
+
+### Сквозной trace_id
+
+Middleware берёт `X-Trace-Id` из запроса или создаёт новый и кладёт его в `ContextVar`.
+`TaskService` сохраняет его в колонку `outbox.trace_id`, relay передаёт его в заголовке
+сообщения Kafka `trace_id`, воркер достаёт заголовок и ставит тот же контекст на время
+обработки, включая DLQ. Один запрос из [docs/trace_demo.jsonl](docs/trace_demo.jsonl)
 
 ```bash
-docker compose run --rm k6 run -e RATE=50 -e DURATION=9m -e ITEMS=items_50k.json /scripts/k6.js
+curl -X POST http://127.0.0.1:8000/async_predict -H 'Content-Type: application/json' \
+  -H 'X-Trace-Id: demo-trace-0001' -d '{"item_id":127}'
 ```
 
-Доля `5xx` держалась около 17%, алерт перешёл в `pending` через полминуты и в `firing`
-ещё через минуту
+```json
+{"time": "2026-12-19T22:04:07.696673+00:00", "level": "INFO", "service": "api", "logger": "moderation.services.tasks", "trace_id": "demo-trace-0001", "message": "Задача модерации создана", "task_id": 5608, "item_id": 127, "event_id": "264aed1f-ae8f-41af-a0bf-562bc10ed6f1"}
+{"time": "2026-12-19T22:04:07.696836+00:00", "level": "INFO", "service": "api", "logger": "uvicorn.access", "trace_id": "demo-trace-0001", "message": "127.0.0.1:51215 - \"POST /async_predict HTTP/1.1\" 200"}
+{"time": "2026-12-19T22:04:07.756701+00:00", "level": "INFO", "service": "worker", "logger": "moderation.workers.moderation_worker", "trace_id": "demo-trace-0001", "message": "Сообщение получено", "partition": 1, "offset": 1868}
+{"time": "2026-12-19T22:04:07.757219+00:00", "level": "INFO", "service": "relay", "logger": "moderation.workers.outbox_relay", "trace_id": "demo-trace-0001", "message": "Событие опубликовано", "event_id": "264aed1f-ae8f-41af-a0bf-562bc10ed6f1", "topic": "moderation.requests"}
+{"time": "2026-12-19T22:04:07.975572+00:00", "level": "INFO", "service": "worker", "logger": "moderation.workers.moderation_worker", "trace_id": "demo-trace-0001", "message": "Результат модерации сохранён", "task_id": 5608, "item_id": 127, "is_violation": false}
+{"time": "2026-12-19T22:04:07.975855+00:00", "level": "INFO", "service": "worker", "logger": "moderation.workers.moderation_worker", "trace_id": "demo-trace-0001", "message": "Сообщение обработано", "partition": 1, "offset": 1868, "status": "completed"}
+```
+
+Relay пишет строку после подтверждения от брокера, поэтому она может оказаться на миллисекунду
+позже, чем воркер уже получил сообщение. Заголовок `trace_id` видно и в Redpanda Console
+в карточке сообщения на вкладке Headers
+
+### Проверка мониторинга
+
+После запуска всех процессов на http://localhost:9090/targets должны быть `up` цели `api`,
+`relay` и `worker`. Цель `worker` на `:8003` будет `down`, пока не запущен второй воркер.
+Дашборд `Moderation service` в Grafana открывается сразу после `docker compose up`, его JSON
+лежит в `observability/grafana/provisioning/dashboards/json/moderation.json`. На нём блоки SLO,
+RED по API, насыщение по CPU и пулу, модель с кэшем и bulkhead, фоновая обработка с
+сообщениями воркера, ретраями, DLQ, e2e задач и outbox. Перцентили считаются через
+`histogram_quantile`
+
+## SLO и алерт
+
+SLO для `/simple_predict` описаны в [SLO.md](SLO.md). Доступность 99.5% ответов без `5xx`
+за 30 дней, задержка 99% ответов быстрее 300 мс. Алерт `SimplePredictErrorBudgetBurn` в
+`observability/prometheus/alerts.yml` срабатывает, когда бюджет сгорает в 14.4 раза быстрее
+нормы одновременно за 1 час и за 5 минут
+
+Для проверки API запускался с `MODEL_FAILURE_RATE=0.2`, а k6 ходил по 50 тысячам объявлений,
+чтобы кэш не прятал ошибки модели. Данные Prometheus перед этим очищены через
+`docker compose rm -sfv prometheus`, иначе в часовое окно попадают миллионы успешных запросов
+из нагрузочных прогонов
+
+```bash
+uv run python -m scripts.seed --items 50000 --output load/items_50k.json
+MODEL_DELAY_MIN_S=0.05 MODEL_DELAY_MAX_S=0.3 MODEL_FAILURE_RATE=0.2 uv run fastapi dev --host 0.0.0.0
+docker compose run --rm k6 run -e RATE=50 -e DURATION=7m -e ITEMS=items_50k.json /scripts/k6.js
+```
+
+Доля `5xx` держалась около 17%, алерт перешёл в `pending` через полминуты и в `firing` ещё
+через минуту
 
 ![Алерт в firing](docs/images/alert_firing.png)
 
@@ -267,78 +318,91 @@ docker compose run --rm k6 run -e RATE=50 -e DURATION=9m -e ITEMS=items_50k.json
 ## Нагрузочное тестирование
 
 Сценарий `load/k6.js` использует открытую модель `constant-arrival-rate`. Частота и
-длительность задаются через `RATE` и `DURATION`, файл с объявлениями через `ITEMS`.
-Необязательный `ASYNC_RATE` добавляет поток `POST /async_predict`, чтобы на дашборде
-ожили панели воркера. В `thresholds` записаны оба SLO, доля `5xx` меньше 0.5% и p99
-меньше 300 мс
+длительность задаются через `RATE` и `DURATION`, файл с объявлениями через `ITEMS`,
+необязательный `ASYNC_RATE` добавляет поток `POST /async_predict`. В `thresholds` записаны
+оба SLO, доля `5xx` меньше 0.5% и p99 меньше 300 мс
 
-Все прогоны шли по 2 минуты на ноутбуке с Apple Silicon, k6 в Docker на той же машине,
-`MODEL_DELAY_MIN_S=0.05 MODEL_DELAY_MAX_S=0.3`, 1000 объявлений. Задержки из k6,
-доля попаданий в кэш и CPU процесса API с дашборда. CPU больше 100% значит, что кроме
+```bash
+docker compose run --rm k6 run -e RATE=1000 -e DURATION=2m /scripts/k6.js
+```
+
+Прогоны по 2 минуты на ноутбуке с Apple Silicon, k6 в Docker на той же машине,
+`MODEL_DELAY_MIN_S=0.05 MODEL_DELAY_MAX_S=0.3`, 1000 объявлений, два воркера. Задержки
+из k6, доля попаданий в кэш и CPU процесса API с дашборда. CPU больше 100% значит, что кроме
 event loop работают потоки, в которых пишется аудит-лог
 
 | RATE | Фактический RPS | p50, мс | p95, мс | p99, мс | 5xx | Cache hit | CPU API |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 100, холодный | 100 | 2.2 | 158.5 | 280.4 | 0% | 91.4% | 20% |
-| 100 | 100 | 2.0 | 3.0 | 3.7 | 0% | 100% | 19% |
-| 300 | 300 | 1.5 | 2.3 | 3.1 | 0% | 100% | 38% |
-| 600 | 600 | 1.0 | 2.1 | 3.1 | 0% | 100% | 48% |
-| 1000 | 1000 | 0.8 | 1.7 | 2.5 | 0% | 100% | 55% |
-| 1500 | 1500 | 0.8 | 1.6 | 4.0 | 0% | 100% | 66% |
-| 2000 | 2000 | 0.8 | 2.0 | 17.6 | 0% | 100% | 78% |
-| 2500 | 2500 | 1.0 | 15.2 | 33.3 | 0% | 100% | 98% |
-| 3000 | 3000 | 1.6 | 29.2 | 47.5 | 0% | 99.7% | 119% |
-| 3500 | 2616 | 4172 | 8079 | 8514 | 0% | 99.8% | 121% |
-| 4000 | 2598 | 5366 | 8702 | 9609 | 0% | 99.9% | 121% |
-| 5000 | 2114 | 2.6 | 28862 | 32730 | 1.05% | 96.1% | 59% |
+| 100, холодный | 100 | 2.4 | 162.0 | 281.4 | 0% | 92.8% | 21% |
+| 100 | 100 | 2.3 | 3.4 | 4.2 | 0% | 100% | 21% |
+| 500 | 500 | 1.1 | 2.0 | 2.8 | 0% | 100% | 45% |
+| 1000 | 1000 | 0.9 | 1.5 | 2.4 | 0% | 100% | 56% |
+| 1500 | 1500 | 0.8 | 1.7 | 6.3 | 0% | 100% | 65% |
+| 2000 | 2000 | 0.9 | 2.5 | 17.5 | 0% | 100% | 85% |
+| 2500 | 2500 | 1.5 | 23.4 | 38.3 | 0% | 100% | 109% |
+| 3000 | 1898 | 6077 | 8278 | 8859 | 0% | 99.2% | 118% |
 
-### Предел
+### Предел и узкое место
 
-До 2500 RPS сервис укладывается в оба SLO с большим запасом. На 3000 RPS он ещё держит
-p99 в 47 мс, но CPU уже упёрся в потолок, в обработке до 150 запросов, и с добавленными
-20 RPS `/async_predict` тот же RATE уже не выдерживается. С 3500 RPS сервис перестаёт
-укладываться в SLO. Пропускная способность падает примерно до 2600 RPS, k6 не успевает
-запускать итерации, в обработке до 32 тысяч запросов, p50 растёт до секунд
+До 2500 RPS сервис укладывается в оба SLO. На 3000 RPS он разваливается, пропускная
+способность падает до 1900 RPS, k6 не успевает запускать итерации, в обработке до 18 тысяч
+запросов, p50 растёт до 6 секунд
 
-Насыщается CPU единственного процесса API. На графике CPU выходит на плато около 120%
-одновременно с плато RPS, при этом cache hit 100%, модель почти не вызывается, а пул
-PostgreSQL в рабочих прогонах свободен. Пул заполняется до 10 соединений и ожидание из
-него растёт только после развала, потому что голодающий event loop медленно возвращает
-соединения. На 5000 RPS из-за этого появились `503 database_unavailable`, ошибки Redis по
-таймауту и обрывы запросов клиентом. Следующий шаг масштабирования это несколько воркеров
-uvicorn или несколько экземпляров API
+Насыщается CPU единственного процесса API. CPU выходит на плато около 120% одновременно
+с плато RPS, при этом cache hit 100%, модель почти не вызывается, а пул PostgreSQL в рабочих
+прогонах свободен. Пул заполняется только после развала, потому что голодающий event loop
+медленно возвращает соединения. По сравнению с ДЗ6 предел снизился примерно на 500 RPS,
+потому что теперь каждая строка access log форматируется в JSON. Следующий шаг масштабирования
+это несколько воркеров uvicorn или несколько экземпляров API
 
-![Серия прогонов от 100 до 5000 RPS](docs/images/load_series.png)
+![Серия прогонов от 100 до 3000 RPS](docs/images/load_series.png)
 
-### Холодный и тёплый кэш
-
-Перед холодным прогоном выполнялся `docker compose exec redis redis-cli FLUSHALL`.
-На 100 RPS холодный прогон даёт p95 158 мс и p99 280 мс, потому что промахи ждут модель
-от 50 до 300 мс. Тёплый на той же частоте даёт p95 3 мс и p99 3.7 мс. Тысяча объявлений
-набирается в кэш за первые полминуты, поэтому за весь холодный прогон hit ratio 91%.
-Прогон по 50 тысячам объявлений, где почти всё промахи, показывает p50 154 мс и p95 292 мс
-
-### Самый тяжёлый прогон
-
-Скриншот снят во время прогона на 4000 RPS вместе с 20 RPS `/async_predict` после минуты
-на 3000 RPS. На нём видно плато CPU выше 100%, рост in-flight до 32 тысяч и задержек
-до десятков секунд. Заодно видно ограничение воркера. Он обрабатывает сообщения по одному,
-модель думает в среднем 175 мс, поэтому воркер успевает около 5 сообщений в секунду,
-и при 20 задачах в секунду p99 `moderation_task_e2e_seconds` вырос до 4 минут
+Скриншот снят во время самого тяжёлого прогона, минута на 2500 RPS и затем 3000 RPS вместе
+с 20 RPS `/async_predict`. Видно плато CPU, рост in-flight и задержек. Два воркера обрабатывают
+около 11 сообщений в секунду, по 5-6 на воркер, потому что каждый обрабатывает сообщения
+по одному, а модель думает в среднем 175 мс. При 20 задачах в секунду очередь растёт, и p99
+`moderation_task_e2e_seconds` уходит в минуты. Для такого потока нужно три воркера по числу
+партиций или больше партиций
 
 ![Дашборд во время самого тяжёлого прогона](docs/images/dashboard_heavy.png)
 
+### Холодный и тёплый кэш
+
+Перед холодным прогоном выполнялся `docker compose exec redis redis-cli FLUSHALL`. На 100 RPS
+холодный прогон дал p95 162 мс и p99 281 мс, потому что промахи ждут модель от 50 до 300 мс.
+Тёплый на той же частоте дал p95 3.4 мс и p99 4.2 мс. Тысяча объявлений набирается в кэш за
+первые полминуты, поэтому за весь холодный прогон hit ratio 93%
+
+### Bulkhead под нагрузкой
+
+Отдельный прогон на 600 RPS по 50 тысячам объявлений с пустым кэшем, где почти все запросы
+промахи. Модель при 50 одновременных вызовах по 175 мс успевает около 285 вызовов в секунду,
+остальное bulkhead отклоняет за 100 мс с `503` и `Retry-After: 1`. Отклонено 20% запросов,
+`model_in_flight` держится на 50, p99 успешных ответов 391 мс вместо роста очереди.
+По мере заполнения кэша отказов становится меньше
+
+```bash
+uv run python -m scripts.seed --items 50000 --output load/items_50k.json
+docker compose exec redis redis-cli FLUSHALL
+docker compose run --rm k6 run -e RATE=600 -e DURATION=2m -e ITEMS=items_50k.json /scripts/k6.js
+```
+
+![Bulkhead на холодном кэше](docs/images/bulkhead.png)
+
 ## Тесты
 
-Интеграционным тестам нужны Redis и PostgreSQL с применёнными миграциями. Фикстуры создают записи
-со сгенерированными идентификаторами и удаляют их после каждого теста
+Unit-тесты не требуют PostgreSQL и Redis. Репозитории, клиенты, Kafka producer и consumer
+в них заменены моками. Они проверяют API, бизнес-логику, репозитории и кэш, ретраи и DLQ,
+graceful shutdown по настоящему `SIGTERM`, relay, cron задачи, метрики, таймауты, bulkhead,
+trace_id и JSON логи. Интеграционные тесты помечены `@pytest.mark.integration` и работают
+с PostgreSQL и Redis. Каждый из них накатывает миграции в отдельную схему и удаляет её после
+себя, ключи Redis пишутся с уникальным префиксом, поэтому повторный запуск не спотыкается
+об оставшиеся данные
 
 ```bash
 uv run pytest -m "not integration"
 uv run pytest -m integration
 ```
 
-Метрики в тестах читаются через `REGISTRY.get_sample_value` и сравниваются как разница
-до и после запроса, потому что счётчики общие на весь процесс
-
-Все проверки (Ruff, mypy, pytest): `make check`
+Интеграционным тестам нужны `docker compose up -d --wait` и применённые миграции. Все
+проверки вместе с Ruff, mypy и покрытием 100% запускаются через `make check`

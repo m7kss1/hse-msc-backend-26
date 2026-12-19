@@ -1,6 +1,6 @@
 from typing import Protocol
 
-from moderation.domain.models import ModerationPolicy
+from moderation.models.domain import ModerationPolicy
 
 
 class PolicyRepository(Protocol):

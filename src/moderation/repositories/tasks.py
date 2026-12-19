@@ -1,95 +1,54 @@
-import json
-from uuid import uuid4
+from datetime import datetime
 
-from moderation.api.errors import ItemNotFoundError
-from moderation.api.schemas import PendingTask, TaskResult
-from moderation.database import acquire
-from moderation.repositories.cache import PredictionCache
-from moderation.repositories.items import ItemRepository
-from moderation.services.moderation import ModerationService, run_model
+from asyncpg import Connection
 
-REQUEST_TOPIC = "moderation.requests"
+from moderation.models.schemas import TaskResult
 
 
-async def enqueue(item_id: int) -> PendingTask:
-    async with acquire() as db, db.transaction():
-        row = await db.fetchrow(
+class TaskRepository:
+    def __init__(self, connection: Connection) -> None:
+        self._connection = connection
+
+    async def create(self, item_id: int) -> tuple[int, datetime] | None:
+        row = await self._connection.fetchrow(
             """
             INSERT INTO moderation_results (item_id)
-            SELECT id FROM items WHERE id = $1 AND NOT is_closed FOR SHARE
+            SELECT id FROM advertisements WHERE id = $1 AND NOT is_closed FOR SHARE
             RETURNING id, created_at
             """,
             item_id,
         )
-        if row is None:
-            raise ItemNotFoundError
-        event_id = uuid4()
-        payload = {
-            "event_id": str(event_id),
-            "task_id": row["id"],
-            "item_id": item_id,
-            "created_at": row["created_at"].isoformat(),
-        }
-        await db.execute(
-            "INSERT INTO outbox (event_id, topic, key, payload) VALUES ($1, $2, $3, $4)",
-            event_id,
-            REQUEST_TOPIC,
-            str(item_id),
-            json.dumps(payload),
-        )
-        return PendingTask(task_id=row["id"])
+        return None if row is None else (row["id"], row["created_at"])
 
-
-async def get_task(task_id: int) -> TaskResult | None:
-    cache = PredictionCache()
-    key = cache.key("task", task_id)
-    cached = await cache.get(key)
-    if cached is not None:
-        return TaskResult.model_validate_json(cached)
-    async with acquire() as db, db.transaction():
-        row = await db.fetchrow(
+    async def get(self, task_id: int) -> TaskResult | None:
+        row = await self._connection.fetchrow(
             """SELECT id AS task_id, status, is_violation, error_message
                FROM moderation_results WHERE id = $1 FOR SHARE""",
             task_id,
         )
-        if row is None:
-            return None
-        result = TaskResult(**row)
-        await cache.set(key, result.model_dump_json())
-        return result
+        return None if row is None else TaskResult(**row)
 
-
-async def predict_item(item_id: int, service: ModerationService) -> bool:
-    cache = PredictionCache()
-    key = cache.key("item", item_id)
-    cached = await cache.get(key)
-    if cached is not None:
-        return cached == "true"
-    async with acquire() as db:
-        listing = await ItemRepository(db).get_for_prediction(item_id)
-    if listing is None:
-        raise ItemNotFoundError
-    decision = await run_model(service, listing)
-    await cache.set(key, json.dumps(decision))
-    async with acquire() as db:
-        closed = await db.fetchval("SELECT is_closed FROM items WHERE id = $1", item_id)
-    if closed is not False:
-        await cache.delete(key)
-        raise ItemNotFoundError
-    return decision
-
-
-async def close_item(item_id: int) -> None:
-    cache = PredictionCache()
-    async with acquire() as db, db.transaction():
-        updated = await db.fetchval(
-            "UPDATE items SET is_closed = TRUE WHERE id = $1 RETURNING id", item_id
+    async def complete(self, task_id: int, item_id: int, is_violation: bool) -> bool:
+        updated = await self._connection.fetchval(
+            """UPDATE moderation_results SET status = 'completed', is_violation = $3,
+               processed_at = now() WHERE id = $1 AND item_id = $2 AND status = 'pending'
+               RETURNING id""",
+            task_id,
+            item_id,
+            is_violation,
         )
-        if updated is None:
-            raise ItemNotFoundError
-        tasks = await db.fetch(
+        return updated is not None
+
+    async def fail(self, task_id: int, error_message: str) -> None:
+        await self._connection.execute(
+            """UPDATE moderation_results SET status = 'failed', error_message = $2,
+               processed_at = now() WHERE id = $1 AND status = 'pending'""",
+            task_id,
+            error_message,
+        )
+
+    async def delete_for_item(self, item_id: int) -> list[int]:
+        rows = await self._connection.fetch(
             "DELETE FROM moderation_results WHERE item_id = $1 RETURNING id", item_id
         )
-        await cache.delete(
-            cache.key("item", item_id), *(cache.key("task", row["id"]) for row in tasks)
-        )
+        return [row["id"] for row in rows]

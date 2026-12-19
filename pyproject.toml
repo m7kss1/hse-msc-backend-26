@@ -3,9 +3,9 @@ requires = ["hatchling>=1.27,<2"]
 build-backend = "hatchling.build"
 
 [project]
-name = "homework-06-moderation"
+name = "moderation-service"
 version = "0.1.0"
-description = "ДЗ 6: наблюдаемость и устойчивость сервиса модерации"
+description = "Итоговый проект: сервис модерации объявлений"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
@@ -54,7 +54,7 @@ branch = true
 [tool.coverage.report]
 show_missing = true
 skip_empty = true
-exclude_also = ["^\\s*\\.\\.\\.$"]
+exclude_also = ["^\\s*\\.\\.\\.$", "if __name__ == .__main__.:"]
 
 [tool.ruff]
 target-version = "py312"
@@ -66,8 +66,12 @@ select = ["E", "F", "I", "UP", "B", "SIM", "C4", "RUF"]
 [tool.mypy]
 python_version = "3.12"
 strict = true
-files = ["jobs", "scripts", "src", "main.py", "tests"]
+files = ["scripts", "src", "main.py", "tests"]
 
 [[tool.mypy.overrides]]
 module = ["aiokafka", "aiokafka.*"]
 ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["moderation.workers.*"]
+disallow_subclassing_any = false

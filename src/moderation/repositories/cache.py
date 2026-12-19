@@ -1,62 +1,28 @@
 import logging
-from collections.abc import Awaitable
-from os import getenv
-from typing import cast
 
-from redis.asyncio import Redis
-from redis.asyncio.retry import Retry
-from redis.backoff import NoBackoff
 from redis.exceptions import RedisError
 
-from moderation.metrics import CACHE_REQUESTS
-from moderation.settings import get_settings
-
-# 15 минут покрывают повторные запросы и ограничивают время хранения редко читаемых результатов.
-RESULT_TTL_SECONDS = 15 * 60
+from moderation.clients.redis.client import RedisClient
+from moderation.models.schemas import TaskResult
+from moderation.observability.metrics import CACHE_REQUESTS
 
 logger = logging.getLogger(__name__)
 
 
-class _State:
-    client: Redis | None = None
-
-
-def open_cache() -> None:
-    settings = get_settings()
-    _State.client = Redis.from_url(
-        settings.redis_url,
-        decode_responses=True,
-        socket_connect_timeout=settings.redis_timeout_s,
-        socket_timeout=settings.redis_timeout_s,
-        retry=Retry(NoBackoff(), 0),
-    )
-
-
-async def close_cache() -> None:
-    client, _State.client = _State.client, None
-    if client is not None:
-        await client.aclose()
-
-
-def redis_client() -> Redis:
-    if _State.client is None:
-        raise RuntimeError("Клиент Redis не открыт")
-    return _State.client
-
-
 class PredictionCache:
-    def __init__(self) -> None:
-        self.url = get_settings().redis_url
-        self.prefix = getenv("REDIS_PREFIX", "moderation")
+    def __init__(self, client: RedisClient, prefix: str, ttl_s: int) -> None:
+        self._redis = client.redis
+        self.prefix = prefix
+        self.ttl_s = ttl_s
 
     def key(self, kind: str, identifier: int) -> str:
         return f"{self.prefix}:{kind}:{identifier}"
 
     async def get(self, key: str) -> str | None:
         try:
-            value = await redis_client().get(key)
+            value = await self._redis.get(key)
         except (RedisError, OSError):
-            logger.warning("Кэш недоступен при чтении %s", key, exc_info=True)
+            logger.warning("Кэш недоступен при чтении", extra={"key": key}, exc_info=True)
             CACHE_REQUESTS.labels("error").inc()
             return None
         CACHE_REQUESTS.labels("miss" if value is None else "hit").inc()
@@ -64,13 +30,30 @@ class PredictionCache:
 
     async def set(self, key: str, value: str) -> None:
         try:
-            await redis_client().set(key, value, ex=RESULT_TTL_SECONDS)
+            await self._redis.set(key, value, ex=self.ttl_s)
         except (RedisError, OSError):
-            logger.warning("Кэш недоступен при записи %s", key, exc_info=True)
+            logger.warning("Кэш недоступен при записи", extra={"key": key}, exc_info=True)
             CACHE_REQUESTS.labels("error").inc()
 
     async def delete(self, *keys: str) -> None:
-        await redis_client().delete(*keys)
+        await self._redis.delete(*keys)
 
-    async def ping(self) -> None:
-        await cast(Awaitable[bool], redis_client().ping())
+    async def get_prediction(self, item_id: int) -> bool | None:
+        value = await self.get(self.key("item", item_id))
+        return None if value is None else value == "true"
+
+    async def set_prediction(self, item_id: int, is_violation: bool) -> None:
+        await self.set(self.key("item", item_id), "true" if is_violation else "false")
+
+    async def get_task(self, task_id: int) -> TaskResult | None:
+        value = await self.get(self.key("task", task_id))
+        return None if value is None else TaskResult.model_validate_json(value)
+
+    async def set_task(self, task: TaskResult) -> None:
+        await self.set(self.key("task", task.task_id), task.model_dump_json())
+
+    async def invalidate_task(self, task_id: int) -> None:
+        await self.delete(self.key("task", task_id))
+
+    async def invalidate_item(self, item_id: int, task_ids: list[int]) -> None:
+        await self.delete(self.key("item", item_id), *(self.key("task", t) for t in task_ids))

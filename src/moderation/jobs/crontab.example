@@ -1,0 +1,2 @@
+*/5 * * * * cd /opt/moderation && /opt/moderation/.venv/bin/python -m moderation.jobs.moderation_monitor >> /opt/moderation/logs/cron.log 2>&1
+0 3 * * * cd /opt/moderation && /opt/moderation/.venv/bin/python -m moderation.jobs.outbox_cleanup >> /opt/moderation/logs/cron.log 2>&1

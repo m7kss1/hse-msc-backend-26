@@ -1,0 +1,6 @@
+{"time": "2026-12-19T22:04:30.075743+00:00", "level": "INFO", "service": "worker", "logger": "moderation.workers.moderation_worker", "trace_id": null, "message": "Воркер запущен", "group_id": "moderation-worker"}
+{"time": "2026-12-19T22:04:34.872327+00:00", "level": "INFO", "service": "worker", "logger": "moderation.workers.moderation_worker", "trace_id": "graceful-demo-01", "message": "Сообщение получено", "partition": 2, "offset": 1787}
+{"time": "2026-12-19T22:04:35.567181+00:00", "level": "INFO", "service": "worker", "logger": "moderation.workers.moderation_worker", "trace_id": null, "message": "Получен сигнал остановки, дорабатываем текущее сообщение"}
+{"time": "2026-12-19T22:04:37.907903+00:00", "level": "INFO", "service": "worker", "logger": "moderation.workers.moderation_worker", "trace_id": "graceful-demo-01", "message": "Результат модерации сохранён", "task_id": 5609, "item_id": 128, "is_violation": false}
+{"time": "2026-12-19T22:04:37.908335+00:00", "level": "INFO", "service": "worker", "logger": "moderation.workers.moderation_worker", "trace_id": "graceful-demo-01", "message": "Сообщение обработано", "partition": 2, "offset": 1787, "status": "completed"}
+{"time": "2026-12-19T22:04:37.919015+00:00", "level": "INFO", "service": "worker", "logger": "moderation.workers.moderation_worker", "trace_id": null, "message": "Воркер остановлен"}
